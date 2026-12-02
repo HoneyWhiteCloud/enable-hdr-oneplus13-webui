@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<root>
-  <features>
-    <feature name="HdrGeneric" enable="1">
-      <!-- An empty list means global HDR support on known ColorOS 16 builds. -->
-    </feature>
-  </features>
-</root>
