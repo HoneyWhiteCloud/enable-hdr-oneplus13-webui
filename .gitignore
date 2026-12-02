@@ -1,0 +1,22 @@
+# Runtime/user state. customize.sh creates these on-device.
+/appList.xml
+/appList_new.xml
+/app_cache.json
+/backup/
+/config/
+/state/
+/my_product/
+/.hdr-tmp/
+/log.txt
+/webui.log
+
+# Generated XML shares the OEM filenames; never package a local sample as a
+# prebuilt override. hdrctl.sh always regenerates these from a clean backup.
+/multimedia_display_feature_config.xml
+/multimedia_display_uir_config.xml
+
+# Local reference folders & dev artifacts.
+/enable-hdr-oneplus13-webui-原始版本/
+/音量鍵控制action選單示範.sh
+/dist/
+/*.zip

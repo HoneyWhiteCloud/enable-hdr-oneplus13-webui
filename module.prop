@@ -1,6 +1,6 @@
 id=enable-hdr-oneplus13-webui
 name=Enable HDR for OnePlus 13 (WebUI)
-version=v1.6.7
-versionCode=1670
+version=v2.1.0
+versionCode=2100
 author=Oxford,HoneyWhiteCloud(coolapk酷安同名),FTReey@coolapk
-description=本模块目前只在ColorOS 15/16上测试能够使用，其他版本系统请自行测试，更多功能请查看WebUI。
+description=ColorOS 15/16 HDR 白名单管理；全新 Material Design 3 WebUI（浅色/深色/动态取色、系统内置识别、导入导出），单遍 awk 极速挂载与 WebUI X 兼容。

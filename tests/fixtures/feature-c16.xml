@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <features>
+    <feature enable="1" name="HdrGeneric">
+      <supportApp>com.stock.video</supportApp>
+    </feature>
+  </features>
+</root>

@@ -1,1606 +1,1071 @@
-// ==== HDR WebUI main.js — Core Logic Functions ====
-// 用法：<script type="module" src="scripts/main.js"></script>
-import { exec, spawn, toast } from './assets/kernelsu.js';
-import { t, initI18n, applyI18n } from './i18n.js';
-import { mergeXMLFiles, checkBackupFiles, getConfigStatus } from './xml-merger.js';
-import { uiController, setupDOMContentLoaded, setupWindowEvents } from './ui-controller.js';
-import { fileLog, logger, clearLogOnStartup } from './logger-service.js';
+// ============================================================================
+// Material Design 3 WebUI — Main State & Keyed DOM Controller
+// ============================================================================
 
-const MODULE_DIR    = '/data/adb/modules/enable-hdr-oneplus13-webui';
-const APP_LIST_XMLS = [
-  `${MODULE_DIR}/appList.xml`,   // 你模块的 XML（大写 L）
-];
-const LOG_PATH      = `${MODULE_DIR}/webui.log`;
-const CACHE_PATH    = `${MODULE_DIR}/app_cache.json`; // 应用名称缓存文件
-// 移除 LOG_MAX_BYTES，因为每次启动都会清除日志
+import {
+  t,
+  initI18n,
+  applyI18n,
+  setLang,
+  getLangSetting
+} from './i18n.js';
+import { logger, clearLogOnStartup } from './logger-service.js';
+import { iconLoader } from './icon-loader.js';
+import {
+  bootstrapBackend,
+  discoverPackages,
+  runLabelPipeline,
+  queueSelectionWrite,
+  scheduleXmlRebuild,
+  saveLabelCache,
+  setMountMode,
+  applyNow,
+  rebuildXmlNow,
+  scheduleSourceRefresh,
+  fetchDiagnosticsReport,
+  exportListToDownload,
+  rebootDevice,
+  triggerNativeToast,
+  isValidPackageName,
+  fallbackAppName
+} from './bridge.js';
 
-// DOM元素获取函数现在由UI控制器提供
-const $ = (id) => uiController.$(id);
-const listEl   = () => uiController.listEl();
-const emptyEl  = () => uiController.emptyEl();
-const searchEl = () => uiController.searchEl();
-const loadEl   = () => uiController.loadEl();
-const countEl  = () => uiController.countEl();
+// ---------- Application State ----------
+const state = {
+  isDemo: false,
+  status: {},
+  apps: [],                  // [{ pkg, name, labeled, failed, isSystem, uninstalled, stockHdr, stockUir }]
+  appMap: new Map(),         // pkg -> app
+  cardNodes: new Map(),      // pkg -> HTMLElement (keyed DOM reuse: zero icon flicker!)
+  selected: new Set(),
+  stockFeature: new Set(),
+  stockUir: new Set(),
+  cache: new Map(),
+  cacheDirty: false,
+  cacheWasEmpty: false,
 
-// 状态
-let APPS = [];             // [{ pkg, name, apk?, labeled:boolean }]
-let APP_MAP = new Map();   // pkg -> app
-let SELECTED = new Set();  // 预选集合
-let FILTER_Q = '';
-let NEED_SORT_SELECTED = false; // 是否需要将已选应用排到前面
-let LABEL_CACHE = new Map(); // 内存中的应用名称缓存 pkg -> name
-let PERSISTENT_CACHE = new Map(); // 从文件读取的持久化缓存 pkg -> {name, timestamp}
-let CACHE_DIRTY = false; // 缓存是否有未保存的更改
-let AUTO_SAVE_ENABLED = true; // 是否启用自动保存功能
-// IS_FIRST_RENDER 现在由UI控制器管理
+  // UI filter & sort state
+  searchQuery: '',
+  activeTab: 'all',          // 'all' | 'selected' | 'stock'
+  includeSystem: false,
+  sortSelectedFirst: true,
+  pinnedOrder: null,         // Captures sort snapshot until user re-sorts
 
-// 状态栏管理现在由UI控制器处理
-let STATUS_BAR = uiController.STATUS_BAR;
+  // Pipeline tracking
+  pipelineToken: 0,
+  isLoadingPackages: true,
+  isResolvingLabels: false
+};
 
-// 超时和失败管理
-const MAX_RETRY_COUNT = 3; // 最大尝试次数
-const TIMEOUT_MS = 10000; // 10秒总超时
-const API_TIMEOUT_MS = 5000; // 单个API调用超时（5秒）
-let APP_RETRY_COUNT = new Map(); // pkg -> retry_count
-let APP_FIRST_ATTEMPT = new Map(); // pkg -> first_attempt_timestamp
-let FAILED_APPS = new Set(); // 记录获取失败的应用
+const $ = (id) => document.getElementById(id);
 
-// API超时包装函数
-function withTimeout(promise, timeoutMs = API_TIMEOUT_MS) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => 
-      setTimeout(() => reject(new Error('API_TIMEOUT')), timeoutMs)
-    )
-  ]);
+// ---------- Theme & Palette Management ----------
+const LS_THEME_KEY = 'hdr_webui_theme';
+const LS_PALETTE_KEY = 'hdr_webui_palette';
+
+function applyThemeAndPalette(theme, palette) {
+  const validTheme = ['auto', 'light', 'dark'].includes(theme) ? theme : 'auto';
+  const validPalette = ['indigo', 'emerald', 'amber', 'rose', 'monet'].includes(palette) ? palette : 'indigo';
+  const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+  const isDark = validTheme === 'dark' || (validTheme === 'auto' && prefersDark);
+
+  document.documentElement.setAttribute('data-theme', validTheme);
+  document.documentElement.setAttribute('data-resolved-theme', isDark ? 'dark' : 'light');
+  document.documentElement.setAttribute('data-palette', validPalette);
+
+  try {
+    localStorage.setItem(LS_THEME_KEY, validTheme);
+    localStorage.setItem(LS_PALETTE_KEY, validPalette);
+  } catch (_) {}
+
+  document.querySelectorAll('[data-theme-opt]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.themeOpt === validTheme);
+  });
+  document.querySelectorAll('[data-palette-opt]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.paletteOpt === validPalette);
+  });
 }
 
-// —— 工具 & 日志 ——
-const isPromise = (x) => !!x && typeof x.then === 'function';
-async function runExec(cmd, opts){
-  try { const r = exec(cmd, opts); return isPromise(r) ? await r : r; }
-  catch(e){ return { errno: 1, stdout: '', stderr: String(e) }; }
-}
+async function probeMonetSupport() {
+  // Check if host WebView already injected Monet variables or supports mui colors.css
+  const rootStyle = getComputedStyle(document.documentElement);
+  if (rootStyle.getPropertyValue('--primary').trim()) {
+    const swatch = $('monetSwatch');
+    if (swatch) swatch.hidden = false;
+    return;
+  }
+  if (state.isDemo) return;
 
-// 状态栏更新函数现在由UI控制器处理
-function updateStatusBar() {
-  uiController.updateStatusBar();
-}
-
-// ---------- logging ----------
-// 日志管理现在由独立的日志服务处理
-
-// ---------- 持久化缓存管理 ----------
-// 初始化缓存文件（如果不存在则创建空文件）
-async function initCacheFile(){
-  try{
-    // 检查文件是否存在
-    const checkResult = await runExec(`sh -c '[ -f "${CACHE_PATH}" ] && echo "exists" || echo "not_exists"'`);
-    const exists = (checkResult.stdout || '').trim() === 'exists';
-    
-    if (!exists) {
-      await fileLog('cache','init-create',{ path: CACHE_PATH });
-      
-      // 确保目录存在
-      await ensureCacheDir();
-      
-      // 创建空的缓存文件
-      const emptyCache = JSON.stringify({}, null, 2);
-      const cmd = `sh -c 'cat > "${CACHE_PATH}" << "EOF"
-${emptyCache}
-EOF
-chmod 0644 "${CACHE_PATH}"'`;
-      
-      const r = await runExec(cmd);
-      if (r.errno === 0) {
-        await fileLog('cache','init-success',{ path: CACHE_PATH });
-      } else {
-        await fileLog('cache','init-error',{ errno: r.errno, stderr: r.stderr, path: CACHE_PATH });
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1200);
+    const res = await fetch('https://mui.kernelsu.org/internal/colors.css', { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (res.ok) {
+      const cssText = await res.text();
+      if (cssText.includes('--primary')) {
+        const style = document.createElement('style');
+        style.textContent = cssText;
+        document.head.prepend(style);
+        const swatch = $('monetSwatch');
+        if (swatch) swatch.hidden = false;
       }
+    }
+  } catch (_) {}
+}
+
+// ---------- MD3 Snackbar ----------
+let snackbarTimer = null;
+let snackbarActionHandler = null;
+
+function showSnackbar(message, { actionLabel = '', onAction = null, duration = 3400, nativeAlso = false } = {}) {
+  const bar = $('snackbar');
+  const msgEl = $('snackbarMsg');
+  const actBtn = $('snackbarAction');
+  if (!bar || !msgEl || !actBtn) return;
+
+  if (snackbarTimer) clearTimeout(snackbarTimer);
+  msgEl.textContent = message;
+
+  if (actionLabel && typeof onAction === 'function') {
+    actBtn.textContent = actionLabel;
+    actBtn.hidden = false;
+    snackbarActionHandler = onAction;
+  } else {
+    actBtn.hidden = true;
+    snackbarActionHandler = null;
+  }
+
+  bar.classList.add('visible');
+  if (nativeAlso) triggerNativeToast(message);
+
+  snackbarTimer = setTimeout(() => {
+    bar.classList.remove('visible');
+  }, duration);
+}
+
+// ---------- MD3 Confirmation Dialog ----------
+let confirmResolver = null;
+
+function askConfirm({ title, body, okLabel, danger = false }) {
+  const overlay = $('confirmOverlay');
+  const titleEl = $('confirmTitleEl');
+  const bodyEl = $('confirmBodyEl');
+  const okBtn = $('confirmOkBtn');
+  if (!overlay || !titleEl || !bodyEl || !okBtn) {
+    return Promise.resolve(false);
+  }
+
+  titleEl.textContent = title;
+  bodyEl.textContent = body;
+  okBtn.textContent = okLabel || t('confirmOk');
+  okBtn.className = danger ? 'md-btn danger' : 'md-btn filled';
+  overlay.classList.add('open');
+  syncBodyScrollLock();
+
+  return new Promise((resolve) => {
+    confirmResolver = resolve;
+  });
+}
+
+function syncBodyScrollLock() {
+  const locked =
+    $('controlSheet')?.classList.contains('open') ||
+    $('diagOverlay')?.classList.contains('open') ||
+    $('transferOverlay')?.classList.contains('open') ||
+    $('confirmOverlay')?.classList.contains('open');
+  document.body.classList.toggle('modal-open', Boolean(locked));
+}
+
+function closeConfirm(result) {
+  const overlay = $('confirmOverlay');
+  if (overlay) overlay.classList.remove('open');
+  syncBodyScrollLock();
+  if (confirmResolver) {
+    const fn = confirmResolver;
+    confirmResolver = null;
+    fn(Boolean(result));
+  }
+}
+
+// ---------- Status Pill & Control Sheet Overview ----------
+function renderStatusUI() {
+  const s = state.status || {};
+  const pill = $('statusPill');
+  const pillText = $('statusPillText');
+  const selCount = state.selected.size;
+
+  if (pill && pillText) {
+    if (s.featureScheme === 'hdr_generic_global') {
+      pill.dataset.state = 'ok';
+      pillText.textContent = t('statusGlobalHdr');
+    } else if (selCount === 0 && !s.featureGenerated && !s.uirGenerated) {
+      pill.dataset.state = 'idle';
+      pillText.textContent = t('statusIdle');
+    } else if (s.featureEffective && s.uirEffective && (s.featureGenerated || s.uirGenerated)) {
+      pill.dataset.state = 'ok';
+      const activeBackend = s.runtimeMode || s.effectiveMode || 'bind';
+      pillText.textContent = activeBackend === 'meta'
+        ? t('statusActiveMeta', { count: selCount })
+        : t('statusActiveBind', { count: selCount });
     } else {
-      await fileLog('cache','init-exists',{ path: CACHE_PATH });
+      pill.dataset.state = 'warn';
+      pillText.textContent = t('statusPendingReboot', { count: selCount });
     }
-  }catch(e){
-    await fileLog('cache','init-exception',{ error: String(e), path: CACHE_PATH });
   }
+
+  // Update Sheet Overview Tiles
+  const rootTile = $('tileRootValue');
+  if (rootTile) {
+    const root = s.root || '—';
+    const meta = s.metaId ? ` · ${s.metaId}` : '';
+    rootTile.textContent = `${root}${meta}`;
+  }
+
+  const mountTile = $('tileMountValue');
+  if (mountTile) {
+    const mode = (s.runtimeMode || s.effectiveMode || 'bind').toUpperCase();
+    const eff = (s.featureEffective && s.uirEffective) ? t('effectiveYes') : t('effectiveNo');
+    mountTile.textContent = `${mode} (${eff})`;
+  }
+
+  const featTile = $('tileFeatureValue');
+  if (featTile) {
+    const scheme = s.featureScheme || '—';
+    if (scheme === 'hdr_generic_global') featTile.textContent = t('schemeGlobal');
+    else if (scheme === 'inactive') featTile.textContent = t('schemeInactive');
+    else if (scheme === 'missing_backup') featTile.textContent = t('schemeMissing');
+    else if (scheme === 'unsupported') featTile.textContent = t('schemeUnsupported');
+    else featTile.textContent = `${scheme} (+${s.featureSelected ?? selCount})`;
+  }
+
+  const uirTile = $('tileUirValue');
+  if (uirTile) {
+    if (s.uirScheme === 'inactive') uirTile.textContent = t('schemeInactive');
+    else if (s.uirScheme === 'unsupported') uirTile.textContent = t('schemeUnsupported');
+    else uirTile.textContent = `app_list (+${s.uirSelected ?? selCount})`;
+  }
+
+  // Sync Mount Mode Radio Cards
+  const cfgMode = ['auto', 'meta', 'bind'].includes(s.configuredMode) ? s.configuredMode : 'auto';
+  document.querySelectorAll('#mountModeGroup .mode-card').forEach((card) => {
+    const isMatch = card.dataset.mode === cfgMode;
+    card.classList.toggle('active', isMatch);
+    card.setAttribute('aria-checked', String(isMatch));
+  });
 }
 
-// 初始化 appList_new.xml 文件（如果不存在则创建空文件）
-async function initAppListNewFile(){
-  try{
-    const APP_LIST_NEW_PATH = `${MODULE_DIR}/appList_new.xml`;
-    
-    // 检查文件是否存在
-    const checkResult = await runExec(`sh -c '[ -f "${APP_LIST_NEW_PATH}" ] && echo "exists" || echo "not_exists"'`);
-    const exists = (checkResult.stdout || '').trim() === 'exists';
-    
-    if (!exists) {
-      await fileLog('applist_new','init-create',{ path: APP_LIST_NEW_PATH });
-      
-      // 确保目录存在
-      await ensureCacheDir();
-      
-      // 创建空的 appList_new.xml 文件
-      const emptyContent = '';
-      const cmd = `sh -c 'cat > "${APP_LIST_NEW_PATH}" << "EOF"
-${emptyContent}
-EOF
-chmod 0644 "${APP_LIST_NEW_PATH}"'`;
-      
-      const r = await runExec(cmd);
-      if (r.errno === 0) {
-        await fileLog('applist_new','init-success',{ path: APP_LIST_NEW_PATH });
-      } else {
-        await fileLog('applist_new','init-error',{ errno: r.errno, stderr: r.stderr, path: APP_LIST_NEW_PATH });
-      }
-    } else {
-      await fileLog('applist_new','init-exists',{ path: APP_LIST_NEW_PATH });
-    }
-  }catch(e){
-    await fileLog('applist_new','init-exception',{ error: String(e) });
+// ---------- Progress Banner ----------
+function updateProgressBanner() {
+  const banner = $('progressBanner');
+  const textEl = $('progressText');
+  const pctEl = $('progressPercent');
+  const fillEl = $('progressFill');
+  if (!banner || !textEl || !pctEl || !fillEl) return;
+
+  if (state.isLoadingPackages) {
+    banner.hidden = false;
+    textEl.textContent = state.includeSystem ? t('statusLoadingSystem') : t('statusInit');
+    pctEl.textContent = '';
+    fillEl.classList.add('indeterminate');
+    fillEl.style.width = '';
+    return;
   }
+
+  if (state.isResolvingLabels && state.apps.length > 0) {
+    const total = state.apps.length;
+    const done = state.apps.filter((a) => a.labeled).length;
+    if (done < total) {
+      banner.hidden = false;
+      const pct = Math.round((done / total) * 100);
+      textEl.textContent = state.cacheWasEmpty
+        ? t('statusMatchingFirst', { done, total })
+        : t('statusMatchingCheck', { done, total });
+      pctEl.textContent = `${pct}%`;
+      fillEl.classList.remove('indeterminate');
+      fillEl.style.width = `${pct}%`;
+      return;
+    }
+  }
+
+  banner.hidden = true;
 }
 
-// 初始化 appList.xml 文件（如果不存在则创建空文件）
-async function initAppListFile(){
-  try{
-    const APP_LIST_PATH = `${MODULE_DIR}/appList.xml`;
-    
-    // 检查文件是否存在
-    const checkResult = await runExec(`sh -c '[ -f "${APP_LIST_PATH}" ] && echo "exists" || echo "not_exists"'`);
-    const exists = (checkResult.stdout || '').trim() === 'exists';
-    
-    if (!exists) {
-      await fileLog('applist','init-create',{ path: APP_LIST_PATH });
-      
-      // 确保目录存在
-      await ensureCacheDir();
-      
-      // 创建空的 appList.xml 文件
-      const emptyContent = '';
-      const cmd = `sh -c 'cat > "${APP_LIST_PATH}" << "EOF"
-${emptyContent}
-EOF
-chmod 0644 "${APP_LIST_PATH}"'`;
-      
-      const r = await runExec(cmd);
-      if (r.errno === 0) {
-        await fileLog('applist','init-success',{ path: APP_LIST_PATH });
-      } else {
-        await fileLog('applist','init-error',{ errno: r.errno, stderr: r.stderr, path: APP_LIST_PATH });
-      }
-    } else {
-      await fileLog('applist','init-exists',{ path: APP_LIST_PATH });
-    }
-  }catch(e){
-    await fileLog('applist','init-exception',{ error: String(e) });
-  }
+// ---------- Keyed Card Creation & Updates (Zero Flicker!) ----------
+function renderCardBadges(app, badgesEl) {
+  if (!badgesEl) return;
+  badgesEl.textContent = '';
+
+  const addTag = (label, cls) => {
+    const span = document.createElement('span');
+    span.className = `app-tag ${cls}`;
+    span.textContent = label;
+    badgesEl.appendChild(span);
+  };
+
+  if (app.uninstalled) addTag(t('tagUninstalled'), 'tag-uninstalled');
+  if (app.isSystem) addTag(t('tagSystem'), 'tag-system');
+  if (app.stockHdr) addTag(t('tagStockHdr'), 'tag-stock');
+  if (app.stockUir) addTag(t('tagStockUir'), 'tag-stock');
 }
 
-async function loadPersistentCache(){
-  let cacheWasEmpty = true;
-  
-  try{
-    await fileLog('cache','load-start',{ path: CACHE_PATH });
-    
-    // 首先尝试初始化缓存文件
-    await initCacheFile();
-    
-    const r = await runExec(`sh -c 'cat "${CACHE_PATH}" 2>/dev/null'`);
-    const content = (r.stdout || '').trim();
-    
-    if (!content) {
-      await fileLog('cache','load-empty',{ path: CACHE_PATH });
-      STATUS_BAR.isFirstTime = true;
-      return cacheWasEmpty;
-    }
+function getOrCreateCardNode(app) {
+  let node = state.cardNodes.get(app.pkg);
+  if (!node) {
+    const tpl = $('cardTemplate');
+    node = tpl.content.firstElementChild.cloneNode(true);
+    node.dataset.pkg = app.pkg;
 
-    // 尝试解析 JSON
-    try{
-      const cacheData = JSON.parse(content);
-      let loadedCount = 0;
-      
-      // 验证数据格式并加载
-      if (cacheData && typeof cacheData === 'object') {
-        const entries = Object.entries(cacheData);
-        if (entries.length > 0) {
-          cacheWasEmpty = false;
-        }
-        
-        for (const [pkg, info] of entries) {
-          if (info && typeof info === 'object' && info.name && typeof info.name === 'string') {
-            PERSISTENT_CACHE.set(pkg, {
-              name: info.name,
-              timestamp: info.timestamp || Date.now()
-            });
-            LABEL_CACHE.set(pkg, info.name); // 同时加载到内存缓存
-            loadedCount++;
-          }
-        }
-      }
-      
-      await fileLog('cache','load-success',{ 
-        loadedCount, 
-        totalEntries: Object.keys(cacheData || {}).length 
-      });
-      
-    }catch(parseError){
-      await fileLog('cache','load-parse-error',{ 
-        error: String(parseError),
-        contentLength: content.length 
-      });
-      // 解析错误时不抛出异常，继续运行
-    }
-    
-  }catch(readError){
-    await fileLog('cache','load-read-error',{ error: String(readError) });
+    const iconContainer = node.querySelector('.app-icon-container');
+    const loaderEl = node.querySelector('.loader');
+    const iconEl = node.querySelector('.app-icon');
+    const pkgEl = node.querySelector('.package-name');
+
+    if (iconContainer) iconContainer.dataset.uninstalled = app.uninstalled ? '1' : '0';
+    if (loaderEl) loaderEl.setAttribute('data-package', app.pkg);
+    if (iconEl) iconEl.setAttribute('data-package', app.pkg);
+    if (pkgEl) pkgEl.textContent = app.pkg;
+
+    state.cardNodes.set(app.pkg, node);
   }
-  
-  // 设置状态：如果缓存为空则为首次加载，否则需要检查名称变化
-  STATUS_BAR.isFirstTime = cacheWasEmpty;
-  STATUS_BAR.isChecking = !cacheWasEmpty;
-  
-  return cacheWasEmpty;
+
+  const nameEl = node.querySelector('.app-name');
+  if (nameEl && nameEl.textContent !== app.name) {
+    nameEl.textContent = app.name;
+  }
+
+  const badgesEl = node.querySelector('.app-badges');
+  renderCardBadges(app, badgesEl);
+
+  const isSel = state.selected.has(app.pkg);
+  node.classList.toggle('is-selected', isSel);
+  const cb = node.querySelector('.checkbox');
+  if (cb && cb.checked !== isSel) {
+    cb.checked = isSel;
+  }
+
+  return node;
 }
 
-// 确保缓存目录存在
-async function ensureCacheDir(){
-  try{
-    // 确保模块目录存在并具有正确权限
-    await runExec(`sh -c 'mkdir -p "$(dirname "${CACHE_PATH}")" && chmod 755 "$(dirname "${CACHE_PATH}")"'`);
+function syncCardSelectionState(pkg) {
+  const node = state.cardNodes.get(pkg);
+  if (!node) return;
+  const isSel = state.selected.has(pkg);
+  node.classList.toggle('is-selected', isSel);
+  const cb = node.querySelector('.checkbox');
+  if (cb) cb.checked = isSel;
+}
+
+function refreshChipCounts() {
+  const allCount = state.apps.length;
+  const selCount = state.selected.size;
+  const stockCount = state.apps.filter((a) => a.stockHdr || a.stockUir).length;
+
+  const elAll = $('countAll');
+  const elSel = $('countSelected');
+  const elStock = $('countStock');
+  if (elAll) elAll.textContent = String(allCount);
+  if (elSel) elSel.textContent = String(selCount);
+  if (elStock) elStock.textContent = String(stockCount);
+}
+
+function getFilteredAndSortedApps() {
+  const q = state.searchQuery.trim().toLowerCase();
+
+  let list = state.apps.filter((app) => {
+    if (state.activeTab === 'selected' && !state.selected.has(app.pkg)) return false;
+    if (state.activeTab === 'stock' && !(app.stockHdr || app.stockUir)) return false;
+    if (q) {
+      return app.pkg.toLowerCase().includes(q) || (app.name || '').toLowerCase().includes(q);
+    }
     return true;
-  }catch(e){
-    await fileLog('cache','ensure-dir-error',{ error: String(e) });
-    return false;
-  }
+  });
+
+  // Use a stable sort snapshot while toggling individual checkboxes so cards
+  // do not jump away under the user's finger mid-tap!
+  const pinnedSet = state.pinnedOrder;
+  list.sort((a, b) => {
+    if (state.sortSelectedFirst) {
+      const aTop = pinnedSet ? pinnedSet.has(a.pkg) : state.selected.has(a.pkg);
+      const bTop = pinnedSet ? pinnedSet.has(b.pkg) : state.selected.has(b.pkg);
+      if (aTop !== bTop) return aTop ? -1 : 1;
+    }
+    return (a.name || a.pkg).localeCompare(b.name || b.pkg, undefined, { sensitivity: 'base' });
+  });
+
+  return list;
 }
 
-// 保存缓存到文件
-// 缓存保存锁，防止并发写入
-let CACHE_SAVE_LOCK = false;
-
-async function savePersistentCache(){
-  if (!CACHE_DIRTY || CACHE_SAVE_LOCK) return; // 没有更改或正在保存则不保存
-  
-  CACHE_SAVE_LOCK = true;
-  
-  try{
-    await fileLog('cache','save-start',{ cacheSize: PERSISTENT_CACHE.size });
-    
-    // 确保目录存在
-    const dirReady = await ensureCacheDir();
-    if (!dirReady) {
-      await fileLog('cache','save-abort','Directory not ready');
-      return;
-    }
-    
-    // 构建保存对象
-    const cacheData = {};
-    for (const [pkg, info] of PERSISTENT_CACHE.entries()) {
-      cacheData[pkg] = {
-        name: info.name,
-        timestamp: info.timestamp || Date.now()
-      };
-    }
-    
-    // 生成 JSON 内容
-    const jsonContent = JSON.stringify(cacheData, null, 2);
-    const tempFile = `${CACHE_PATH}.tmp`;
-    
-    // 写入临时文件，然后原子性地移动到目标位置
-    const cmd = `sh -c 'cat > "${tempFile}" << "EOF"
-${jsonContent}
-EOF
-if [ $? -eq 0 ]; then
-  mv "${tempFile}" "${CACHE_PATH}" && chmod 0644 "${CACHE_PATH}"
-else
-  rm -f "${tempFile}" 2>/dev/null || true
-  exit 1
-fi'`;
-
-    const r = await runExec(cmd);
-    
-    if (r.errno === 0) {
-      CACHE_DIRTY = false; // 标记为已保存
-      await fileLog('cache','save-success',{ 
-        entriesCount: Object.keys(cacheData).length,
-        fileSize: jsonContent.length,
-        filePath: CACHE_PATH
-      });
-    } else {
-      await fileLog('cache','save-error',{ 
-        errno: r.errno, 
-        stderr: r.stderr,
-        filePath: CACHE_PATH
-      });
-    }
-    
-  }catch(saveError){
-    await fileLog('cache','save-exception',{ error: String(saveError) });
-  } finally {
-    CACHE_SAVE_LOCK = false;
+function renderAppList({ reanchorSort = false } = {}) {
+  if (reanchorSort || !state.pinnedOrder) {
+    state.pinnedOrder = new Set(state.selected);
   }
-}
 
-// 全局实时更新UI的函数
-function updateAppNameInUI(pkg, name) {
-  if (!pkg || !name) return false;
+  refreshChipCounts();
+  renderStatusUI();
 
-  const row = document.querySelector(`.card[data-pkg="${pkg}"]`);
-  if (row) {
-    const nameEl = row.querySelector('.app-name');
-    if (nameEl) {
-      const wasUpdated = nameEl.textContent !== name;
-      nameEl.textContent = name;
+  const listEl = $('list');
+  const emptyEl = $('emptyState');
+  const emptyDescEl = $('emptyDesc');
+  if (!listEl || !emptyEl) return;
 
-      // 同时更新应用对象状态
-      const app = APP_MAP.get(pkg);
-      if (app && wasUpdated) {
-        const wasUnlabeled = !app.labeled;
-        app.name = name;
-        app.labeled = true;
+  const visibleApps = getFilteredAndSortedApps();
 
-        // 只有在应用之前未标记时才增加计数
-        if (wasUnlabeled) {
-          STATUS_BAR.labeledApps++;
-          updateStatusBar();
-        }
+  if (visibleApps.length === 0) {
+    listEl.replaceChildren();
+    emptyEl.hidden = false;
+    if (emptyDescEl) {
+      if (state.searchQuery.trim()) emptyDescEl.textContent = t('emptyDescSearch');
+      else if (state.activeTab === 'selected') emptyDescEl.textContent = t('emptyDescSelected');
+      else if (state.activeTab === 'stock') emptyDescEl.textContent = t('emptyDescStock');
+      else emptyDescEl.textContent = t('emptyDescSearch');
+    }
+    return;
+  }
+
+  emptyEl.hidden = true;
+  const desiredNodes = visibleApps.map((app) => getOrCreateCardNode(app));
+
+  // Minimal DOM reconciliation: only touch DOM order if nodes actually changed
+  let identical = listEl.children.length === desiredNodes.length;
+  if (identical) {
+    for (let i = 0; i < desiredNodes.length; i++) {
+      if (listEl.children[i] !== desiredNodes[i]) {
+        identical = false;
+        break;
       }
-      return wasUpdated;
     }
   }
-  return false;
+
+  if (!identical) {
+    const frag = document.createDocumentFragment();
+    for (const node of desiredNodes) frag.appendChild(node);
+    listEl.replaceChildren(frag);
+  }
+
+  iconLoader.setupIconIntersectionObserver();
 }
 
-// 添加或更新缓存条目
-function updateCache(pkg, name) {
-  if (!pkg || !name) return;
+// ---------- Persistence Helpers ----------
+function persistSelectionRealtime({ showFeedback = false } = {}) {
+  const pkgs = Array.from(state.selected);
+  refreshChipCounts();
+  renderStatusUI();
 
-  const existing = PERSISTENT_CACHE.get(pkg);
-  const now = Date.now();
-
-  // 如果名称发生变化，更新缓存
-  if (!existing || existing.name !== name) {
-    PERSISTENT_CACHE.set(pkg, {
-      name: name,
-      timestamp: now
+  queueSelectionWrite(pkgs)
+    .then(() => {
+      scheduleXmlRebuild((nextStatus) => {
+        state.status = nextStatus;
+        renderStatusUI();
+      });
+      if (showFeedback) {
+        showSnackbar(t('toastSavedRealtime', { count: pkgs.length }));
+      }
+    })
+    .catch((err) => {
+      logger.error('save', 'Realtime save failed', { error: String(err) });
+      showSnackbar(t('toastOpFailed'), { nativeAlso: true });
     });
-    LABEL_CACHE.set(pkg, name); // 同步到内存缓存
-    CACHE_DIRTY = true; // 标记缓存需要保存
-
-    // 立即更新UI中的显示
-    updateAppNameInUI(pkg, name);
-  }
 }
 
-// 批量更新缓存
-function batchUpdateCache(updates) {
-  let changeCount = 0;
-  for (const [pkg, name] of updates.entries()) {
-    if (pkg && name) {
-      const existing = PERSISTENT_CACHE.get(pkg);
-      if (!existing || existing.name !== name) {
-        updateCache(pkg, name);
-        changeCount++;
+// ---------- Package Loading & Label Resolution ----------
+async function reloadPackageList() {
+  const token = ++state.pipelineToken;
+  state.isLoadingPackages = true;
+  updateProgressBanner();
 
-        // 立即更新UI显示
-        updateAppNameInUI(pkg, name);
-      }
-    }
-  }
+  try {
+    const entries = await discoverPackages({
+      selectedSet: state.selected,
+      includeSystem: state.includeSystem
+    });
 
-  if (changeCount > 0) {
-    // 在标签获取过程中更频繁地保存，减少用户等待
-    setTimeout(() => savePersistentCache(), 500);
-  }
-}
+    if (token !== state.pipelineToken) return;
 
-// 清理缓存中不存在的应用
-async function cleanupCache() {
-  if (PERSISTENT_CACHE.size === 0) return;
-  
-  const currentPkgs = new Set(APPS.map(app => app.pkg));
-  const cacheKeys = Array.from(PERSISTENT_CACHE.keys());
-  let removedCount = 0;
-  
-  for (const pkg of cacheKeys) {
-    if (!currentPkgs.has(pkg)) {
-      PERSISTENT_CACHE.delete(pkg);
-      LABEL_CACHE.delete(pkg);
-      removedCount++;
-      CACHE_DIRTY = true;
-    }
-  }
-  
-  if (removedCount > 0) {
-    await fileLog('cache','cleanup',{ removedCount, remainingCount: PERSISTENT_CACHE.size });
-    await savePersistentCache();
-  }
-}
+    state.apps = entries.map(({ pkg, isSystem, uninstalled }) => {
+      const cached = state.cache.get(pkg);
+      const baseName = cached?.name || fallbackAppName(pkg);
+      return {
+        pkg,
+        name: baseName,
+        labeled: Boolean(cached?.name) || uninstalled,
+        failed: Boolean(uninstalled),
+        isSystem: Boolean(isSystem),
+        uninstalled: Boolean(uninstalled),
+        stockHdr: state.stockFeature.has(pkg),
+        stockUir: state.stockUir.has(pkg)
+      };
+    });
 
-// 页面退出时保存缓存
-function setupCacheAutoSave() {
-  // 页面卸载前保存
-  window.addEventListener('beforeunload', () => {
-    if (CACHE_DIRTY) {
-      // 使用 sendBeacon 进行最后的保存尝试
-      try {
-        savePersistentCache();
-      } catch(_) {}
-    }
-  });
-  
-  // 页面隐藏时保存
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && CACHE_DIRTY) {
-      savePersistentCache();
-    }
-  });
-  
-  // 定期保存（每5分钟）
-  setInterval(() => {
-    if (CACHE_DIRTY) {
-      savePersistentCache();
-    }
-  }, 5 * 60 * 1000);
-}
-// UI显示控制函数现在由UI控制器处理
-function showLoading(show) { uiController.showLoading(show); }
-function setCount(sel, total) { uiController.setCount(sel, total); }
+    state.appMap.clear();
+    state.apps.forEach((app) => state.appMap.set(app.pkg, app));
 
-// 菜单交互逻辑 - 已移除，使用setupMenuAnimation代替
+    state.isLoadingPackages = false;
+    state.isResolvingLabels = state.apps.some((a) => !a.labeled);
+    updateProgressBanner();
+    renderAppList({ reanchorSort: true });
 
-// ---------- 已选读取/保存 ----------
-async function loadSelectedFromXml(){
-  const found = new Set();
-  
-  await fileLog('loadSelected','start',{ paths: APP_LIST_XMLS });
+    if (state.isResolvingLabels) {
+      let resolvedSinceFlush = 0;
+      await runLabelPipeline(state.apps, {
+        isCancelled: () => token !== state.pipelineToken,
+        onResolved: (app, label, isFallback) => {
+          app.name = label;
+          app.labeled = true;
+          app.failed = isFallback;
 
-  // 读取文件内容
-  for (const p of APP_LIST_XMLS){
-    const r = await runExec(`sh -c 'cat "${p}" 2>/dev/null'`);
-    const s = (r.stdout||'').trim();
-    
-    await fileLog('loadSelected','read-file',{ path: p, hasContent: !!s, contentLength: s.length });
-    
-    if (!s) continue;
-
-    // 直接逐行读取，不使用 XML 解析器
-    try{
-      const lines = s.split('\n');
-      let foundInFile = 0;
-      
-      for (const line of lines) {
-        const trimmedLine = line.trim();
-        
-        // 跳过空行和注释行（以 <!-- 开头的行）
-        if (!trimmedLine || trimmedLine.startsWith('<!--')) {
-          continue;
-        }
-        
-        // 匹配你的格式：<application name="包名"></application>
-        const appMatch = trimmedLine.match(/<application\s+name="([^"]+)"\s*><\/application>/);
-        if (appMatch && appMatch[1]) {
-          const pkg = appMatch[1].trim();
-          if (pkg) {
-            found.add(pkg);
-            foundInFile++;
+          if (!isFallback) {
+            const prev = state.cache.get(app.pkg);
+            if (!prev || prev.name !== label) {
+              state.cache.set(app.pkg, { name: label, timestamp: Date.now() });
+              state.cacheDirty = true;
+              resolvedSinceFlush++;
+            }
           }
-          continue;
-        }
-        
-        // 兼容旧格式：<app package="包名"/>
-        const legacyMatch = trimmedLine.match(/<app\s+package="([^"]+)"\s*\/?\s*>/);
-        if (legacyMatch && legacyMatch[1]) {
-          const pkg = legacyMatch[1].trim();
-          if (pkg) {
-            found.add(pkg);
-            foundInFile++;
+
+          // Update card title directly in DOM without re-rendering list
+          const node = state.cardNodes.get(app.pkg);
+          const nameEl = node?.querySelector('.app-name');
+          if (nameEl) nameEl.textContent = label;
+
+          updateProgressBanner();
+          if (resolvedSinceFlush >= 25) {
+            resolvedSinceFlush = 0;
+            saveLabelCache(state.cache);
+            state.cacheDirty = false;
           }
-          continue;
-        }
-        
-        // 如果这行看起来像是配置行但没有匹配，记录一下
-        if (trimmedLine.includes('application') || trimmedLine.includes('app')) {
-          await fileLog('loadSelected','unmatched-line',{ line: trimmedLine });
-        }
-      }
-      
-      await fileLog('loadSelected','line-parsed',{ path: p, foundInFile, totalFound: found.size });
-      
-    }catch(e){
-      await fileLog('loadSelected','line-parse-error',{ path: p, error: String(e) });
-    }
-  }
-
-  SELECTED = found;
-  await fileLog('loadSelected','complete',{ totalSelected: SELECTED.size, selectedApps: Array.from(SELECTED) });
-}
-
-// 实时保存选中状态到appList.xml和appList_new.xml（不显示toast通知）
-async function saveSelectedRealtime(){
-  const pkgs = Array.from(SELECTED);
-  
-  // --- 开始：简化逻辑，保存到 appList.xml ---
-  const newLinesOld = [];
-  for (const pkg of pkgs) {
-    newLinesOld.push(`<application name=\"${pkg}\"></application>`);
-  }
-  // 不再保留注释的应用，只保存当前选中的应用
-  
-  const targetOld = `${MODULE_DIR}/appList.xml`;
-  const tmpOld = `${targetOld}.tmp`;
-  
-  let cmdOld;
-  if (newLinesOld.length === 0) {
-    // 当没有选中应用时，创建真正的空文件
-    cmdOld = `sh -c 'touch \"${tmpOld}\" && mv \"${tmpOld}\" \"${targetOld}\" && chmod 0644 \"${targetOld}\"'`;
-  } else {
-    const payloadOld = newLinesOld.join('\n') + '\n';
-    cmdOld =
-      `sh -c 'cat > \"${tmpOld}\" << "EOF"\n${payloadOld}EOF\n` +
-      `mv \"${tmpOld}\" \"${targetOld}\" && chmod 0644 \"${targetOld}\"'`;
-  }
-  
-  await runExec(cmdOld);
-  // --- 结束：旧逻辑 ---
-
-  // --- 开始：简化逻辑，保存到 appList_new.xml ---
-  const newLinesNew = [];
-  for (const pkg of pkgs) {
-    newLinesNew.push(`<app>${pkg}</app>`);
-  }
-  // 不再保留注释的应用，只保存当前选中的应用
-
-  const targetNew = `${MODULE_DIR}/appList_new.xml`;
-  const tmpNew = `${targetNew}.tmp`;
-
-  let cmdNew;
-  if (newLinesNew.length === 0) {
-    // 当没有选中应用时，创建真正的空文件
-    cmdNew = `sh -c 'touch \"${tmpNew}\" && mv \"${tmpNew}\" \"${targetNew}\" && chmod 0644 \"${targetNew}\"'`;
-  } else {
-    const payloadNew = newLinesNew.join('\n') + '\n';
-    cmdNew =
-      `sh -c 'cat > \"${tmpNew}\" << "EOF"\n${payloadNew}EOF\n` +
-      `mv \"${tmpNew}\" \"${targetNew}\" && chmod 0644 \"${targetNew}\"'`;
-  }
-  
-  const rNew = await runExec(cmdNew);
-  // --- 结束：新逻辑 ---
-
-  await fileLog('saveRealtime','result',{
-    errno: rNew.errno,
-    selectedCount: pkgs.length,
-    commentedCount: 0, // 不再保留注释应用
-    format: 'dual-file'
-  });
-  
-  if (rNew.errno !== 0) {
-    await fileLog('saveRealtime','error',{ stderr: rNew.stderr });
-  } else {
-    // 保存成功后自动执行XML合并
-    try {
-      await fileLog('saveRealtime','xml-merge-start');
-      const mergeResult = await mergeXMLFiles();
-      await fileLog('saveRealtime','xml-merge-result', mergeResult);
-    } catch (error) {
-      await fileLog('saveRealtime','xml-merge-error', { error: String(error) });
-    }
-  }
-}
-
-async function saveSelected() {
-  const pkgs = Array.from(SELECTED);
-  
-  // --- 开始：简化逻辑，保存到 appList.xml ---
-  const newLinesOld = [];
-  for (const pkg of pkgs) {
-    newLinesOld.push(`<application name=\"${pkg}\"></application>`);
-  }
-  // 不再保留注释的应用，只保存当前选中的应用
-  
-  const targetOld = `${MODULE_DIR}/appList.xml`;
-  const tmpOld = `${targetOld}.tmp`;
-  
-  let cmdOld;
-  if (newLinesOld.length === 0) {
-    // 当没有选中应用时，创建真正的空文件
-    cmdOld = `sh -c 'touch \"${tmpOld}\" && mv \"${tmpOld}\" \"${targetOld}\" && chmod 0644 \"${targetOld}\"'`;
-  } else {
-    const payloadOld = newLinesOld.join('\n') + '\n';
-    cmdOld =
-      `sh -c 'cat > \"${tmpOld}\" << "EOF"\n${payloadOld}EOF\n` +
-      `mv \"${tmpOld}\" \"${targetOld}\" && chmod 0644 \"${targetOld}\"'`;
-  }
-  
-  await runExec(cmdOld);
-  // --- 结束：旧逻辑 ---
-
-// --- 开始：简化逻辑，保存到 appList_new.xml ---
-const newLinesNew = [];
-for (const pkg of pkgs) {
-  newLinesNew.push(`<app>${pkg}</app>`);
-}
-// 不再保留注释的应用，只保存当前选中的应用
-
-const targetNew = `${MODULE_DIR}/appList_new.xml`;
-const tmpNew = `${targetNew}.tmp`;
-
-let cmdNew;
-if (newLinesNew.length === 0) {
-  // 当没有选中应用时，创建真正的空文件
-  cmdNew = `sh -c 'touch \"${tmpNew}\" && mv \"${tmpNew}\" \"${targetNew}\" && chmod 0644 \"${targetNew}\"'`;
-} else {
-  const payloadNew = newLinesNew.join('\n') + '\n';
-  cmdNew =
-    `sh -c 'cat > \"${tmpNew}\" << "EOF"\n${payloadNew}EOF\n` +
-    `mv \"${tmpNew}\" \"${targetNew}\" && chmod 0644 \"${targetNew}\"'`;
-}
-  
-const rNew = await runExec(cmdNew);
-  // --- 结束：新逻辑 ---
-
-
-  // --- 统一的日志和 UI 反馈 ---
-  // 这里可以只用新文件的保存结果来决定是否成功
-  await fileLog('save','result',{
-    errno: rNew.errno,
-    selectedCount: pkgs.length,
-    commentedCount: 0, // 不再保留注释应用
-    format: 'dual-file'
-  });
-  
-  if (rNew.errno === 0) {
-    // 保存成功后自动执行XML合并
-    try {
-      await fileLog('save','xml-merge-start');
-      const mergeResult = await mergeXMLFiles();
-      await fileLog('save','xml-merge-result', mergeResult);
-      
-      // 手动保存时显示提示
-      toast(t('savedToastNeedsReboot'));
-      NEED_SORT_SELECTED = true;
-      render(APPS);
-    } catch (error) {
-      await fileLog('save','xml-merge-error', { error: String(error) });
-      toast(t('saveFailed'));
-    }
-  } else {
-    toast(t('saveFailed'));
-    await fileLog('save','error',{ stderr: rNew.stderr });
-  }
-}
-
-// ---------- ABI & aapt 检测（仅在真的需要时才调用） ----------
-let AAPT_PATH = '';
-async function detectAbi(){
-  const r = await runExec(`getprop ro.product.cpu.abilist || getprop ro.product.cpu.abi`);
-  const s = (r.stdout||'').toLowerCase();
-  if (s.includes('arm64')) return 'arm64-v8a';
-  if (s.includes('armeabi-v7a')) return 'armeabi-v7a';
-  return 'arm64-v8a';
-}
-async function ensureAapt(){
-  if (AAPT_PATH) return AAPT_PATH;
-  const abi = await detectAbi();
-  const cand = `${MODULE_DIR}/bin/${abi}/aapt`;
-  await runExec(`sh -c '[ -f "${cand}" ] && chmod 0755 "${cand}" || true'`);
-  const ok = await runExec(`sh -c '[ -x "${cand}" ] && echo ok || echo no'`);
-  if ((ok.stdout||'').trim()==='ok'){ AAPT_PATH = cand; }
-  else {
-    const r2 = await runExec(`sh -c 'which aapt 2>/dev/null || which aapt2 2>/dev/null || true'`);
-    AAPT_PATH = (r2.stdout||'').trim().split('\n')[0] || '';
-  }
-  await fileLog('aapt','detect',{ path: AAPT_PATH || null });
-  return AAPT_PATH;
-}
-
-// ---------- 列包（首屏"快"）：只拿包名，先渲染，再懒加载名称 ——
-async function listPackagesFast(){
-  const cmds = [
-    'pm list packages -3',
-    'cmd package list packages -3',
-    '/system/bin/pm list packages -3',
-    '/system/bin/cmd package list packages -3',
-  ];
-  for (const c of cmds){
-    const r = await runExec(c);
-    await fileLog('pm','run',{ cmd:c, errno:r.errno, len:(r.stdout||'').length });
-    if (r.errno===0 && r.stdout){
-      return r.stdout.split('\n').map(s=>s.replace(/^package:/,'').trim()).filter(Boolean);
-    }
-  }
-  return [];
-}
-
-// ---------- 快速通道拿应用名（同步优先，异步为备选） ——
-function fastLabelByAPI(pkg){
-  // 优先检查持久化缓存
-  if (PERSISTENT_CACHE.has(pkg)) {
-    const cached = PERSISTENT_CACHE.get(pkg);
-    LABEL_CACHE.set(pkg, cached.name); // 同步到内存缓存
-    return cached.name;
-  }
-  
-  // 再检查内存缓存
-  if (LABEL_CACHE.has(pkg)) {
-    return LABEL_CACHE.get(pkg);
-  }
-  
-  let label = null;
-  
-  // 尝试同步API调用（KernelSU）
-  try{
-    if (typeof window.ksu?.getPackagesInfo === 'function'){
-      const info = JSON.parse(window.ksu.getPackagesInfo(`[${pkg}]`));
-      if (info?.[0]?.appLabel) {
-        label = String(info[0].appLabel);
-      }
-    }
-  }catch(e){
-    // KernelSU API 失败时静默处理
-  }
-  
-  // 尝试同步API调用（PackageManager）
-  if (!label) {
-    try{
-      if (typeof window.$packageManager !== 'undefined'){
-        const ai = window.$packageManager.getApplicationInfo(pkg, 0, 0);
-        const labelResult = ai?.getLabel?.();
-        if (labelResult) {
-          label = String(labelResult);
-        }
-      }
-    }catch(e){
-      // PackageManager API 失败时静默处理
-    }
-  }
-  
-  // 如果获取到标签，更新缓存
-  if (label) {
-    updateCache(pkg, label);
-  }
-  
-  return label;
-}
-
-// 异步版本的快速API调用（带超时保护）
-async function fastLabelByAPIAsync(pkg){
-  // 先尝试同步版本
-  const syncResult = fastLabelByAPI(pkg);
-  if (syncResult) return syncResult;
-  
-  let label = null;
-  
-  try{
-    // KernelSU API with timeout
-    if (typeof window.ksu?.getPackagesInfo === 'function'){
-      const apiCall = new Promise((resolve) => {
-        try {
-          const info = JSON.parse(window.ksu.getPackagesInfo(`[${pkg}]`));
-          resolve(info?.[0]?.appLabel ? String(info[0].appLabel) : null);
-        } catch(e) {
-          resolve(null);
         }
       });
-      label = await withTimeout(apiCall, 3000);
-    }
-  }catch(e){
-    if (e.message !== 'API_TIMEOUT') {
-      await fileLog('api','ksu-error',{ pkg, error: String(e) });
-    }
-  }
-  
-  if (!label) {
-    try{
-      // PackageManager API with timeout
-      if (typeof window.$packageManager !== 'undefined'){
-        const apiCall = new Promise((resolve) => {
-          try {
-            const ai = window.$packageManager.getApplicationInfo(pkg, 0, 0);
-            const labelResult = ai?.getLabel?.();
-            resolve(labelResult ? String(labelResult) : null);
-          } catch(e) {
-            resolve(null);
-          }
-        });
-        label = await withTimeout(apiCall, 3000);
-      }
-    }catch(e){
-      if (e.message !== 'API_TIMEOUT') {
-        await fileLog('api','pm-error',{ pkg, error: String(e) });
-      }
-    }
-  }
-  
-  if (label) {
-    updateCache(pkg, label);
-  }
-  
-  return label;
-}
 
-// 批量获取应用信息
-async function batchGetLabels(pkgs) {
-  const results = new Map();
-  const toFetch = [];
-  
-  // 先从缓存中获取已有的标签
-  for (const pkg of pkgs) {
-    if (PERSISTENT_CACHE.has(pkg)) {
-      const cached = PERSISTENT_CACHE.get(pkg);
-      results.set(pkg, cached.name);
-      LABEL_CACHE.set(pkg, cached.name); // 同步到内存
-    } else if (LABEL_CACHE.has(pkg)) {
-      results.set(pkg, LABEL_CACHE.get(pkg));
-    } else {
-      toFetch.push(pkg);
-    }
-  }
-  
-  // 只为未缓存的包获取标签
-  if (toFetch.length > 0) {
-    try {
-      if (typeof window.ksu?.getPackagesInfo === 'function' && toFetch.length > 1) {
-        const pkgArray = JSON.stringify(toFetch);
-        const infos = JSON.parse(window.ksu.getPackagesInfo(pkgArray));
-        if (Array.isArray(infos)) {
-          const cacheUpdates = new Map();
-          infos.forEach((info, index) => {
-            if (info?.appLabel && toFetch[index]) {
-              const label = String(info.appLabel);
-              results.set(toFetch[index], label);
-              cacheUpdates.set(toFetch[index], label);
-            }
-          });
-          
-          // 批量更新缓存和状态
-          if (cacheUpdates.size > 0) {
-            batchUpdateCache(cacheUpdates);
-            // 更新状态栏（如果有应用被标记）
-            STATUS_BAR.labeledApps += cacheUpdates.size;
-            updateStatusBar();
-          }
+      if (token === state.pipelineToken) {
+        state.isResolvingLabels = false;
+        updateProgressBanner();
+        if (state.cacheDirty) {
+          await saveLabelCache(state.cache);
+          state.cacheDirty = false;
         }
-      }
-    } catch(e) {
-      // 失败时逐个尝试快速API
-      for (const pkg of toFetch) {
-        const label = fastLabelByAPI(pkg);
-        if (label) {
-          results.set(pkg, label);
+        // Re-sort alphabetically if no search is active and user hasn't scrolled deep
+        if ((window.scrollY || 0) < 80) {
+          renderAppList({ reanchorSort: false });
         }
       }
     }
+  } catch (error) {
+    logger.error('packages', 'Failed to load package list', { error: String(error) });
+    state.isLoadingPackages = false;
+    state.isResolvingLabels = false;
+    updateProgressBanner();
   }
-  
-  return results;
 }
 
-// ---------- 慢通道（只对出现在视口的项尝试）：pm path → aapt → dumpsys —— 
-async function getApkPath(pkg){
+// ---------- Sheet / Menu / Dialog Visibility Helpers ----------
+function setMenuOpen(open) {
+  const menu = $('overflowMenu');
+  const toggle = $('menuToggleBtn');
+  if (!menu || !toggle) return;
+  menu.classList.toggle('open', open);
+  toggle.setAttribute('aria-expanded', String(open));
+}
+
+function setSheetOpen(open) {
+  const backdrop = $('sheetBackdrop');
+  const sheet = $('controlSheet');
+  if (!backdrop || !sheet) return;
+  if (open) setMenuOpen(false);
+  backdrop.classList.toggle('open', open);
+  sheet.classList.toggle('open', open);
+  syncBodyScrollLock();
+}
+
+function setDialogOpen(overlayId, open) {
+  const el = $(overlayId);
+  if (!el) return;
+  if (open) setMenuOpen(false);
+  el.classList.toggle('open', open);
+  syncBodyScrollLock();
+}
+
+// ---------- Import / Export Helpers ----------
+function buildExportJson() {
+  const payload = {
+    module: 'enable-hdr-oneplus13-webui',
+    exportedAt: new Date().toISOString(),
+    packages: [...state.selected].sort()
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+function parseImportText(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
   try {
-    const r = await withTimeout(
-      runExec(`sh -c 'pm path "${pkg}" | grep -m 1 "base.apk" | cut -d: -f2'`),
-      3000 // 3秒超时
-    );
-    return (r.stdout||'').trim();
-  } catch(e) {
-    return '';
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed)) return parsed.map(String).map((s) => s.trim()).filter(isValidPackageName);
+    if (parsed && Array.isArray(parsed.packages)) {
+      return parsed.packages.map(String).map((s) => s.trim()).filter(isValidPackageName);
+    }
+  } catch (_) {}
+
+  const found = [];
+  for (const line of text.split(/[\r\n,;]+/)) {
+    const cleaned = line
+      .replace(/.*name="([^"]+)".*/, '$1')
+      .replace(/<\/?app>/g, '')
+      .trim();
+    if (isValidPackageName(cleaned)) found.push(cleaned);
   }
+  return [...new Set(found)];
 }
-async function labelByAapt(pkg){
+
+async function copyToClipboard(text) {
   try {
-    const apk = await getApkPath(pkg);
-    if (!apk) return '';
-    const aapt = await ensureAapt();
-    if (!aapt) return '';
-    
-    const r = await withTimeout(
-      runExec(`sh -c '${aapt} dump badging "${apk}" 2>/dev/null | grep -m 1 "application-label"'`),
-      5000 // 5秒超时
-    );
-    
-    if (r.errno===0 && r.stdout) {
-      const label = parseAaptLabel(r.stdout);
-      if (label) {
-        updateCache(pkg, label); // 更新缓存
-      }
-      return label;
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
     }
-  } catch(e) {
-    if (e.message !== 'API_TIMEOUT') {
-      await fileLog('api','aapt-error',{ pkg, error: String(e) });
-    }
-  }
-  return '';
+  } catch (_) {}
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  return ok;
 }
 
-async function labelByDump(pkg){
-  const tries = [ `dumpsys package "${pkg}"`, `pm dump "${pkg}"` ];
-  for (const cmd of tries){
+// ---------- Event Binding ----------
+function bindEvents() {
+  // 1. Event Delegation for App List (1 listener for all cards!)
+  const listEl = $('list');
+  listEl?.addEventListener('click', (e) => {
+    const card = e.target.closest('.card');
+    if (!card) return;
+    const pkg = card.dataset.pkg;
+    if (!pkg) return;
+
+    const cb = card.querySelector('.checkbox');
+    const clickedInput = e.target === cb;
+    const nextChecked = clickedInput ? cb.checked : !state.selected.has(pkg);
+
+    if (nextChecked) state.selected.add(pkg);
+    else state.selected.delete(pkg);
+
+    syncCardSelectionState(pkg);
+    if (state.activeTab === 'selected' && !nextChecked) {
+      renderAppList({ reanchorSort: false });
+    }
+    persistSelectionRealtime({ showFeedback: true });
+  });
+
+  // 2. Search Input & Contextual Clear Button
+  const searchInput = $('searchInput');
+  const clearBtn = $('clearSearchBtn');
+  let searchRaf = 0;
+
+  const syncSearchUI = () => {
+    const val = searchInput?.value || '';
+    clearBtn?.classList.toggle('visible', val.length > 0);
+    state.searchQuery = val;
+    if (searchRaf) cancelAnimationFrame(searchRaf);
+    searchRaf = requestAnimationFrame(() => {
+      renderAppList({ reanchorSort: false });
+    });
+  };
+
+  searchInput?.addEventListener('input', syncSearchUI);
+  clearBtn?.addEventListener('click', () => {
+    if (!searchInput) return;
+    searchInput.value = '';
+    syncSearchUI();
+    searchInput.focus();
+  });
+
+  // 3. Filter Chips
+  document.querySelectorAll('.md-chip[data-tab]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      state.activeTab = chip.dataset.tab || 'all';
+      document.querySelectorAll('.md-chip[data-tab]').forEach((c) => {
+        const active = c === chip;
+        c.classList.toggle('selected', active);
+        c.setAttribute('aria-pressed', String(active));
+      });
+      renderAppList({ reanchorSort: true });
+    });
+  });
+
+  const sysChip = $('chipIncludeSystem');
+  sysChip?.addEventListener('click', async () => {
+    state.includeSystem = !state.includeSystem;
+    sysChip.classList.toggle('selected', state.includeSystem);
+    sysChip.setAttribute('aria-pressed', String(state.includeSystem));
+    await reloadPackageList();
+  });
+
+  const sortChip = $('chipSortSelected');
+  sortChip?.addEventListener('click', () => {
+    state.sortSelectedFirst = !state.sortSelectedFirst;
+    sortChip.classList.toggle('selected', state.sortSelectedFirst);
+    sortChip.setAttribute('aria-pressed', String(state.sortSelectedFirst));
+    renderAppList({ reanchorSort: true });
+  });
+
+  // 4. Overflow Menu & Batch Selection with Undo
+  $('menuToggleBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isOpen = $('overflowMenu')?.classList.contains('open');
+    setMenuOpen(!isOpen);
+  });
+
+  document.addEventListener('click', (e) => {
+    const menu = $('overflowMenu');
+    const toggle = $('menuToggleBtn');
+    if (menu?.classList.contains('open') && !menu.contains(e.target) && !toggle?.contains(e.target)) {
+      setMenuOpen(false);
+    }
+  });
+
+  $('menuSelectVisible')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    const snapshot = new Set(state.selected);
+    const visible = getFilteredAndSortedApps().filter((a) => !a.uninstalled);
+    let added = 0;
+    for (const app of visible) {
+      if (!state.selected.has(app.pkg)) {
+        state.selected.add(app.pkg);
+        syncCardSelectionState(app.pkg);
+        added++;
+      }
+    }
+    persistSelectionRealtime();
+    showSnackbar(t('toastSelectBatch', { count: added }), {
+      actionLabel: t('undo'),
+      onAction: () => {
+        state.selected = snapshot;
+        state.apps.forEach((a) => syncCardSelectionState(a.pkg));
+        renderAppList({ reanchorSort: true });
+        persistSelectionRealtime();
+        showSnackbar(t('toastUndone'));
+      }
+    });
+  });
+
+  $('menuDeselectVisible')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    const snapshot = new Set(state.selected);
+    const visible = getFilteredAndSortedApps();
+    let removed = 0;
+    for (const app of visible) {
+      if (state.selected.has(app.pkg)) {
+        state.selected.delete(app.pkg);
+        syncCardSelectionState(app.pkg);
+        removed++;
+      }
+    }
+    if (state.activeTab === 'selected') renderAppList({ reanchorSort: true });
+    persistSelectionRealtime();
+    showSnackbar(t('toastDeselectBatch', { count: removed }), {
+      actionLabel: t('undo'),
+      onAction: () => {
+        state.selected = snapshot;
+        state.apps.forEach((a) => syncCardSelectionState(a.pkg));
+        renderAppList({ reanchorSort: true });
+        persistSelectionRealtime();
+        showSnackbar(t('toastUndone'));
+      }
+    });
+  });
+
+  $('menuTransfer')?.addEventListener('click', () => {
+    setMenuOpen(false);
+    const ta = $('transferTextarea');
+    if (ta) ta.value = buildExportJson();
+    setDialogOpen('transferOverlay', true);
+  });
+
+  $('menuReload')?.addEventListener('click', async () => {
+    setMenuOpen(false);
+    await reloadPackageList();
+  });
+
+  $('menuFullscreen')?.addEventListener('click', async () => {
+    setMenuOpen(false);
+    const docEl = document.documentElement;
+    const active = document.fullscreenElement || document.webkitFullscreenElement;
     try {
-      const r = await withTimeout(runExec(cmd), 4000); // 4秒超时
-      if (r.errno===0 && r.stdout){
-        let m = r.stdout.match(/application-label:\s*(.*)/);
-        if (m && m[1]) {
-          const label = m[1].trim();
-          updateCache(pkg, label); // 更新缓存
-          return label;
-        }
-        m = r.stdout.match(/label=([^\n]+)/);
-        if (m && m[1]) {
-          const label = m[1].trim();
-          updateCache(pkg, label); // 更新缓存
-          return label;
-        }
+      if (active) {
+        await (document.exitFullscreen?.() || document.webkitExitFullscreen?.());
+      } else if (docEl.requestFullscreen || docEl.webkitRequestFullscreen) {
+        await (docEl.requestFullscreen?.() || docEl.webkitRequestFullscreen?.());
+      } else {
+        showSnackbar(t('toastFullscreenUnsupported'));
       }
-    } catch(e) {
-      if (e.message !== 'API_TIMEOUT') {
-        await fileLog('api','dump-error',{ pkg, cmd, error: String(e) });
-      }
-      // 继续尝试下一个命令
+    } catch (_) {
+      showSnackbar(t('toastFullscreenUnsupported'));
     }
-  }
-  return '';
-}
+  });
 
-// 解析 aapt 输出的应用标签
-function parseAaptLabel(output) {
-  const match = output.match(/application-label:'([^']+)'/);
-  return match ? match[1] : '';
-}
+  const syncFullscreenLabel = () => {
+    const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    const el = $('menuFullscreenText');
+    if (el) el.textContent = active ? t('menuExitFullscreen') : t('menuFullscreen');
+  };
+  document.addEventListener('fullscreenchange', syncFullscreenLabel);
+  document.addEventListener('webkitfullscreenchange', syncFullscreenLabel);
 
-// ---------- 快速首屏 + 并发补齐 ----------
-const LABEL_QUEUE = [];
-const LABEL_DONE  = new Set();
-let   LABEL_RUNNING = 0;
-const LABEL_CONCURRENCY = 32; // 恢复32个并发
+  // 5. Control Center Bottom Sheet
+  $('openSheetBtn')?.addEventListener('click', () => setSheetOpen(true));
+  $('statusPill')?.addEventListener('click', () => setSheetOpen(true));
+  $('closeSheetBtn')?.addEventListener('click', () => setSheetOpen(false));
+  $('sheetBackdrop')?.addEventListener('click', () => setSheetOpen(false));
 
-async function labelWorker(){
-  if (LABEL_RUNNING >= LABEL_CONCURRENCY) return;
-  LABEL_RUNNING++;
-  try{
-    while (LABEL_QUEUE.length){
-      const app = LABEL_QUEUE.shift();
-      if (!app) continue;
-
-      // 检查是否已经失败过或者已经标记过
-      if (FAILED_APPS.has(app.pkg) || app.labeled) {
-        // 使用传统命名方式
-        if (!app.labeled) {
-          const tail = app.pkg.split('.').pop() || app.pkg;
-          const fallbackName = tail.charAt(0).toUpperCase() + tail.slice(1);
-
-          updateAppNameInUI(app.pkg, fallbackName);
-        }
-        continue;
+  // Mount Strategy Cards
+  document.querySelectorAll('#mountModeGroup .mode-card').forEach((card) => {
+    card.addEventListener('click', async () => {
+      const mode = card.dataset.mode || 'auto';
+      try {
+        state.status = await setMountMode(mode);
+        renderStatusUI();
+        showSnackbar(t('toastMountSaved'), { nativeAlso: true });
+      } catch (err) {
+        logger.error('mount', 'setMountMode failed', { error: String(err) });
+        showSnackbar(t('toastOpFailed'), { nativeAlso: true });
       }
+    });
+  });
 
-      // 首先检查缓存（持久化和内存）
-      let label = null;
-      let fromCache = false;
-      if (PERSISTENT_CACHE.has(app.pkg)) {
-        const cached = PERSISTENT_CACHE.get(app.pkg);
-        label = cached.name;
-        LABEL_CACHE.set(app.pkg, label); // 同步到内存缓存
-        fromCache = true;
-      } else if (LABEL_CACHE.has(app.pkg)) {
-        label = LABEL_CACHE.get(app.pkg);
-        fromCache = true;
-      }
+  // Theme, Palette & Language Controls
+  document.querySelectorAll('[data-theme-opt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const currentPalette = document.documentElement.getAttribute('data-palette') || 'indigo';
+      applyThemeAndPalette(btn.dataset.themeOpt, currentPalette);
+    });
+  });
 
-      // 如果缓存中没有，尝试获取
-      if (!label) {
-        const now = Date.now();
-        const currentRetryCount = APP_RETRY_COUNT.get(app.pkg) || 0;
-        
-        // 记录首次尝试时间
-        if (!APP_FIRST_ATTEMPT.has(app.pkg)) {
-          APP_FIRST_ATTEMPT.set(app.pkg, now);
-        }
-        
-        const firstAttemptTime = APP_FIRST_ATTEMPT.get(app.pkg);
-        const totalElapsed = now - firstAttemptTime;
-        
-        // 检查是否应该标记为失败：超过重试次数 OR 超过总时间限制
-        if (currentRetryCount >= MAX_RETRY_COUNT || totalElapsed > TIMEOUT_MS) {
-          // 标记为失败并使用传统命名
-          FAILED_APPS.add(app.pkg);
-          STATUS_BAR.failedApps++;
+  document.querySelectorAll('[data-palette-opt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const currentTheme = document.documentElement.getAttribute('data-theme') || 'auto';
+      applyThemeAndPalette(currentTheme, btn.dataset.paletteOpt);
+    });
+  });
 
-          const tail = app.pkg.split('.').pop() || app.pkg;
-          const fallbackName = tail.charAt(0).toUpperCase() + tail.slice(1);
+  window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    const currentTheme = document.documentElement.getAttribute('data-theme') || 'auto';
+    const currentPalette = document.documentElement.getAttribute('data-palette') || 'indigo';
+    if (currentTheme === 'auto') applyThemeAndPalette('auto', currentPalette);
+  });
 
-          updateAppNameInUI(app.pkg, fallbackName);
-          
-          const failureReason = currentRetryCount >= MAX_RETRY_COUNT ? 'max_retries' : 'timeout';
-          await fileLog('label','failed',{ 
-            pkg: app.pkg, 
-            retryCount: currentRetryCount, 
-            totalElapsed: totalElapsed,
-            reason: failureReason,
-            fallbackName: fallbackName 
-          });
-          
-          // 清理相关记录
-          APP_RETRY_COUNT.delete(app.pkg);
-          APP_FIRST_ATTEMPT.delete(app.pkg);
-          continue;
-        }
-        
-        APP_RETRY_COUNT.set(app.pkg, currentRetryCount + 1);
-        
-        // 快速通道先试（一般足够快）
-        label = fastLabelByAPI(app.pkg);
+  document.querySelectorAll('[data-lang-opt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.langOpt || 'auto';
+      setLang(next);
+      document.querySelectorAll('[data-lang-opt]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.langOpt === getLangSetting());
+      });
+      // Re-localize dynamic card badges, status pill & fullscreen item
+      state.apps.forEach((app) => {
+        const node = state.cardNodes.get(app.pkg);
+        if (node) renderCardBadges(app, node.querySelector('.app-badges'));
+      });
+      syncFullscreenLabel();
+      updateProgressBanner();
+      renderAppList({ reanchorSort: false });
+    });
+  });
 
-        // 慢通道只在必要时使用，增加超时处理
-        if (!label) {
-          try {
-            label = await Promise.race([
-              labelByAapt(app.pkg),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000))
-            ]);
-          } catch (e) {
-            // AAPT超时，尝试dumpsys
-            if (!label) {
-              try {
-                label = await Promise.race([
-                  labelByDump(app.pkg),
-                  new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
-                ]);
-              } catch (e2) {
-                // 两个方法都超时，标记为失败
-                label = null;
-              }
-            }
-          }
-        }
-      }
-
-      if (label){
-        // 只要获取到标签就立即标记为完成
-        app.name = label;
-        app.labeled = true;
-        // 成功获取到标签，清除重试计数和时间记录
-        APP_RETRY_COUNT.delete(app.pkg);
-        APP_FIRST_ATTEMPT.delete(app.pkg);
-        
-        updateAppNameInUI(app.pkg, label);
-
-        // 如果标签是新获取的（不是从缓存来的），更新缓存
-        if (!fromCache) {
-          updateCache(app.pkg, label);
-        }
-        
-        // 每获取20个标签就保存一次缓存，减少并发冲突
-        if (STATUS_BAR.labeledApps % 20 === 0) {
-          setTimeout(() => periodicCacheSave(), 500);
-        }
-      } else if (!app.labeled) {
-        // 没有获取到标签，将其重新加入队列等待重试（无论是否来自缓存）
-        const currentRetryCount = APP_RETRY_COUNT.get(app.pkg) || 0;
-        if (currentRetryCount < MAX_RETRY_COUNT) {
-          // 检查应用是否已经在队列中，避免重复
-          if (!LABEL_QUEUE.find(queueApp => queueApp.pkg === app.pkg)) {
-            LABEL_QUEUE.push(app);
-          }
-        } else {
-          // 超过重试次数，使用fallback名称
-          const tail = app.pkg.split('.').pop() || app.pkg;
-          const fallbackName = tail.charAt(0).toUpperCase() + tail.slice(1);
-
-          updateAppNameInUI(app.pkg, fallbackName);
-
-          FAILED_APPS.add(app.pkg);
-          STATUS_BAR.failedApps++;
-          
-          await fileLog('label','fallback',{ pkg: app.pkg, fallbackName: fallbackName, retryCount: currentRetryCount });
-        }
-      }
-      
-      await fileLog('label','update',{ pkg: app.pkg, got: !!label, fromCache: fromCache, retryCount: APP_RETRY_COUNT.get(app.pkg) || 0 });
+  // Quick Apply & Maintenance Buttons
+  const handleApplyNow = async () => {
+    try {
+      state.status = await applyNow(Array.from(state.selected));
+      renderStatusUI();
+      showSnackbar(t('toastApplySuccess'), { nativeAlso: true });
+    } catch (err) {
+      logger.error('mount', 'applyNow failed', { error: String(err) });
+      showSnackbar(t('toastOpFailed'), { nativeAlso: true });
     }
-  } finally {
-    LABEL_RUNNING--;
-    // 检查是否所有标签都已完成
-    setTimeout(checkLabelingComplete, 100);
-    
-    // 确保如果队列中还有项目，继续启动worker
-    if (LABEL_QUEUE.length > 0 && LABEL_RUNNING < LABEL_CONCURRENCY) {
-      setTimeout(() => runLabelWorkers(), 200);
+  };
+
+  $('quickApplyBtn')?.addEventListener('click', handleApplyNow);
+  $('sheetApplyBtn')?.addEventListener('click', async () => {
+    await handleApplyNow();
+    setSheetOpen(false);
+  });
+
+  $('sheetRebuildBtn')?.addEventListener('click', async () => {
+    try {
+      await queueSelectionWrite(Array.from(state.selected));
+      state.status = await rebuildXmlNow();
+      renderStatusUI();
+      showSnackbar(t('toastRebuildSuccess'), { nativeAlso: true });
+    } catch (err) {
+      logger.error('rebuild', 'Manual rebuild failed', { error: String(err) });
+      showSnackbar(t('toastOpFailed'), { nativeAlso: true });
     }
-  }
-}
+  });
 
-// 队列去重函数
-function deduplicateQueue() {
-  if (LABEL_QUEUE.length === 0) return; // 队列为空时直接返回
-  
-  const seen = new Set();
-  const uniqueQueue = [];
-  
-  for (const app of LABEL_QUEUE) {
-    if (app && app.pkg && !seen.has(app.pkg) && !app.labeled) {
-      seen.add(app.pkg);
-      uniqueQueue.push(app);
+  $('sheetRefreshSourceBtn')?.addEventListener('click', async () => {
+    const ok = await askConfirm({
+      title: t('refreshSourceTitle'),
+      body: t('refreshSourceBody'),
+      okLabel: t('refreshSourceAction')
+    });
+    if (!ok) return;
+    try {
+      state.status = await scheduleSourceRefresh();
+      renderStatusUI();
+      showSnackbar(t('toastRefreshScheduled'), { nativeAlso: true });
+    } catch (err) {
+      showSnackbar(t('toastOpFailed'), { nativeAlso: true });
     }
-  }
-  
-  LABEL_QUEUE.length = 0; // 清空后再填入去重的结果
-  LABEL_QUEUE.push(...uniqueQueue);
-}
+  });
 
-// 定义 runLabelWorkers 函数
-function runLabelWorkers(){
-  deduplicateQueue(); // 去重
-  // 这个函数会启动多个 worker 来并发处理所有未标记的应用
-  while (LABEL_QUEUE.length > 0 && LABEL_RUNNING < LABEL_CONCURRENCY) {
-    labelWorker();
-  }
-}
+  // Diagnostics Dialog
+  const loadDiagnostics = async () => {
+    const out = $('diagOutput');
+    if (out) out.textContent = '…';
+    setDialogOpen('diagOverlay', true);
+    const text = await fetchDiagnosticsReport();
+    if (out) out.textContent = text;
+  };
 
-// 检查标签匹配是否完成
-function checkLabelingComplete() {
-  const allAppsLabeled = APPS.every(app => app.labeled);
-  const noWorkersRunning = LABEL_RUNNING === 0;
-  const queueEmpty = LABEL_QUEUE.length === 0;
-  
-  if (allAppsLabeled && noWorkersRunning && queueEmpty && !STATUS_BAR.isCompleted) {
-    STATUS_BAR.isCompleted = true;
-    STATUS_BAR.isFirstTime = false;
-    STATUS_BAR.isChecking = false;
-    STATUS_BAR.showStuckTip = false;
-    
-    // 清理提示定时器
-    if (STATUS_BAR.stuckTipTimer) {
-      clearTimeout(STATUS_BAR.stuckTipTimer);
-      STATUS_BAR.stuckTipTimer = null;
+  $('sheetDiagBtn')?.addEventListener('click', () => {
+    setSheetOpen(false);
+    loadDiagnostics();
+  });
+  $('refreshDiagBtn')?.addEventListener('click', loadDiagnostics);
+  $('closeDiagBtn')?.addEventListener('click', () => setDialogOpen('diagOverlay', false));
+  $('diagOverlay')?.addEventListener('click', (e) => {
+    if (e.target.id === 'diagOverlay') setDialogOpen('diagOverlay', false);
+  });
+  $('copyDiagBtn')?.addEventListener('click', async () => {
+    const text = $('diagOutput')?.textContent || '';
+    if (await copyToClipboard(text)) showSnackbar(t('copiedToast'));
+  });
+
+  // Transfer (Import / Export) Dialog
+  $('closeTransferBtn')?.addEventListener('click', () => setDialogOpen('transferOverlay', false));
+  $('transferOverlay')?.addEventListener('click', (e) => {
+    if (e.target.id === 'transferOverlay') setDialogOpen('transferOverlay', false);
+  });
+  $('copyListBtn')?.addEventListener('click', async () => {
+    const text = $('transferTextarea')?.value || '';
+    if (await copyToClipboard(text)) showSnackbar(t('copiedToast'));
+  });
+  $('exportDownloadBtn')?.addEventListener('click', async () => {
+    try {
+      const json = buildExportJson();
+      const path = await exportListToDownload(json);
+      showSnackbar(t('exportSavedToast', { path }), { nativeAlso: true });
+    } catch (err) {
+      showSnackbar(t('toastOpFailed'), { nativeAlso: true });
     }
-    
-    updateStatusBar();
-    
-    // 延迟显示完成状态后，切换到实用提示
-    const completionDelay = 3000; // 固定3秒显示完成状态
-    setTimeout(() => {
-      const statusTextEl = document.getElementById('statusText');
-      if (statusTextEl && STATUS_BAR.isCompleted) {
-        // 切换到实用提示信息
-        statusTextEl.textContent = t('statusRealtimeTip');
-        statusTextEl.style.opacity = '0.7'; // 稍微降低透明度表示这是提示信息
-      }
-    }, completionDelay);
-  }
-}
-
-// 死锁检测和恢复机制
-let lastProgressCount = 0;
-let lastProgressTime = Date.now();
-let deadlockCheckInterval = null;
-
-function setupDeadlockDetection() {
-  // 每5秒检查一次是否有死锁
-  deadlockCheckInterval = setInterval(async () => {
-    if (STATUS_BAR.isCompleted) {
-      clearInterval(deadlockCheckInterval);
+  });
+  $('importApplyBtn')?.addEventListener('click', async () => {
+    const pkgs = parseImportText($('transferTextarea')?.value || '');
+    if (pkgs.length === 0) {
+      showSnackbar(t('importEmptyToast'));
       return;
     }
-    
-    const currentProgress = STATUS_BAR.labeledApps;
-    const now = Date.now();
-    
-    // 如果10秒内进度没有变化，认为可能存在死锁
-    if (currentProgress === lastProgressCount) {
-      if (now - lastProgressTime > 10000) { // 10秒无进展
-        await handleDeadlock();
+    const prevSnapshot = new Set(state.selected);
+    state.selected = new Set(pkgs);
+    setDialogOpen('transferOverlay', false);
+    await reloadPackageList();
+    persistSelectionRealtime();
+    showSnackbar(t('importSuccessToast', { count: pkgs.length }), {
+      actionLabel: t('undo'),
+      onAction: async () => {
+        state.selected = prevSnapshot;
+        await reloadPackageList();
+        persistSelectionRealtime();
+        showSnackbar(t('toastUndone'));
       }
-    } else {
-      // 进度有变化，更新记录
-      lastProgressCount = currentProgress;
-      lastProgressTime = now;
-    }
-    
-    // 检查是否有未标记的应用但队列为空的情况
-    const unlabeledApps = APPS.filter(app => !app.labeled);
-    if (unlabeledApps.length > 0 && LABEL_QUEUE.length === 0 && LABEL_RUNNING === 0) {
-      await fileLog('recovery','missing-apps',{ 
-        unlabeledCount: unlabeledApps.length,
-        missingApps: unlabeledApps.slice(0, 5).map(app => app.pkg) // 记录前5个
-      });
-      
-      // 重新将未标记的应用加入队列（避免重复）
-      const missingApps = unlabeledApps.filter(app => 
-        !LABEL_QUEUE.find(queueApp => queueApp.pkg === app.pkg)
-      );
-      LABEL_QUEUE.push(...missingApps);
-      runLabelWorkers();
-    }
-    
-    // 检查单个应用是否处理时间过长
-    await checkStuckApps();
-    
-    // 确保worker持续运行
-    runLabelWorkers();
-    
-  }, 5000); // 5秒检查一次
-}
-
-async function handleDeadlock() {
-  await fileLog('deadlock','detected',{ 
-    labeledApps: STATUS_BAR.labeledApps, 
-    totalApps: STATUS_BAR.totalApps,
-    queueLength: LABEL_QUEUE.length,
-    runningWorkers: LABEL_RUNNING
+    });
   });
-  
-  // 强制失败队列中最老的几个应用，更积极处理
-  const stuckApps = LABEL_QUEUE.splice(0, Math.min(10, LABEL_QUEUE.length));
-  for (const app of stuckApps) {
-    if (!app.labeled) {
-      FAILED_APPS.add(app.pkg);
-      STATUS_BAR.failedApps++;
-      
-      const tail = app.pkg.split('.').pop() || app.pkg;
-      const fallbackName = tail.charAt(0).toUpperCase() + tail.slice(1);
 
-      updateAppNameInUI(app.pkg, fallbackName);
-      
-      await fileLog('deadlock','force-failed',{ 
-        pkg: app.pkg, 
-        fallbackName: fallbackName 
-      });
+  // Reboot Button
+  $('sheetRebootBtn')?.addEventListener('click', async () => {
+    const ok = await askConfirm({
+      title: t('rebootTitle'),
+      body: t('rebootBody'),
+      okLabel: t('rebootAction'),
+      danger: true
+    });
+    if (!ok) return;
+    try {
+      await rebootDevice(Array.from(state.selected));
+    } catch (err) {
+      showSnackbar(t('toastOpFailed'), { nativeAlso: true });
     }
-  }
-  
-  updateStatusBar();
-  
-  // 重新启动workers
-  setTimeout(() => {
-    runLabelWorkers();
-  }, 1000);
-}
+  });
 
-async function checkStuckApps() {
-  const now = Date.now();
-  const stuckApps = [];
-  
-  // 检查处理时间过长的应用
-  for (const [pkg, startTime] of APP_FIRST_ATTEMPT.entries()) {
-    if (now - startTime > 45000 && !FAILED_APPS.has(pkg)) { // 45秒还未完成
-      stuckApps.push(pkg);
-    }
-  }
-  
-  // 强制标记为失败
-  for (const pkg of stuckApps) {
-    const app = APP_MAP.get(pkg);
-    if (app && !app.labeled) {
-      FAILED_APPS.add(pkg);
-      STATUS_BAR.failedApps++;
-      
-      const tail = pkg.split('.').pop() || pkg;
-      const fallbackName = tail.charAt(0).toUpperCase() + tail.slice(1);
+  // Confirm Dialog Buttons
+  $('confirmCancelBtn')?.addEventListener('click', () => closeConfirm(false));
+  $('confirmOkBtn')?.addEventListener('click', () => closeConfirm(true));
+  $('confirmOverlay')?.addEventListener('click', (e) => {
+    if (e.target.id === 'confirmOverlay') closeConfirm(false);
+  });
 
-      updateAppNameInUI(pkg, fallbackName);
-      
-      // 清理记录
-      APP_RETRY_COUNT.delete(pkg);
-      APP_FIRST_ATTEMPT.delete(pkg);
-      
-      await fileLog('deadlock','stuck-app-failed',{ 
-        pkg, 
-        totalElapsed: now - APP_FIRST_ATTEMPT.get(pkg), 
-        fallbackName 
-      });
-    }
-  }
-  
-  if (stuckApps.length > 0) {
-    updateStatusBar();
-  }
-}
+  // Snackbar Action
+  $('snackbarAction')?.addEventListener('click', () => {
+    const fn = snackbarActionHandler;
+    snackbarActionHandler = null;
+    $('snackbar')?.classList.remove('visible');
+    if (fn) fn();
+  });
 
-// 定期保存缓存的函数
-async function periodicCacheSave() {
-  if (CACHE_DIRTY) {
-    await savePersistentCache();
-  }
-}
-
-// 设置定期保存缓存
-function setupPeriodicCacheSave() {
-  // 每30秒检查一次是否需要保存缓存
-  setInterval(periodicCacheSave, 30000);
-}
-
-// ---------- IntersectionObserver 初始化 ——
-let OBSERVER = null;
-function initObserver() {
-  OBSERVER = new IntersectionObserver((entries) => {
-    for (const e of entries) {
-      if (e.isIntersecting) {
-        const pkg = e.target.getAttribute('data-pkg');
-        const app = APP_MAP.get(pkg);
-        if (app && !app.labeled) {
-          LABEL_QUEUE.push(app);
-          runLabelWorkers();
-        }
-      }
-    }
-  }, { root: null, rootMargin: '100px', threshold: 0 });
-}
-
-// 渲染应用列表现在由UI控制器处理
-function render(apps) {
-  const result = uiController.render(apps, SELECTED, NEED_SORT_SELECTED, OBSERVER);
-  if (result && result.NEED_SORT_SELECTED !== undefined) {
-    NEED_SORT_SELECTED = result.NEED_SORT_SELECTED;
-  }
-
-  // 重新绑定复选框事件
-  uiController.bindCheckboxEvents(APPS, SELECTED, AUTO_SAVE_ENABLED, saveSelectedRealtime);
-}
-
-// 只更新复选框状态，不重新渲染整个列表（避免图标闪烁）
-function updateCheckboxesOnly() {
-  const cards = document.querySelectorAll('.card');
-  cards.forEach((card) => {
-    const pkg = card.getAttribute('data-pkg');
-    const checkbox = card.querySelector('.checkbox');
-    if (checkbox && pkg) {
-      checkbox.checked = SELECTED.has(pkg);
+  // Global Escape Shortcut
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if ($('confirmOverlay')?.classList.contains('open')) return closeConfirm(false);
+    if ($('diagOverlay')?.classList.contains('open')) return setDialogOpen('diagOverlay', false);
+    if ($('transferOverlay')?.classList.contains('open')) return setDialogOpen('transferOverlay', false);
+    if ($('controlSheet')?.classList.contains('open')) return setSheetOpen(false);
+    if ($('overflowMenu')?.classList.contains('open')) return setMenuOpen(false);
+    if (searchInput && searchInput.value) {
+      searchInput.value = '';
+      syncSearchUI();
     }
   });
 }
 
-// ---------- 过滤 ----------
-function applyFilter(){
-  FILTER_Q = uiController.applyFilter(APPS, FILTER_Q, render);
-}
-
-// ---------- 初始化 ----------
-async function init(){
-  // 初始化国际化
+// ---------- Startup Sequence ----------
+async function bootstrapApp() {
   initI18n();
   applyI18n();
 
-  // 每次启动时清除旧日志
+  // Sync saved theme, palette & language UI controls
+  const savedTheme = document.documentElement.getAttribute('data-theme') || 'auto';
+  const savedPalette = document.documentElement.getAttribute('data-palette') || 'indigo';
+  applyThemeAndPalette(savedTheme, savedPalette);
+
+  document.querySelectorAll('[data-lang-opt]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.langOpt === getLangSetting());
+  });
+
+  bindEvents();
   await clearLogOnStartup();
 
-  await fileLog('init','start',{ ua:(navigator?.userAgent)||'', url:(location?.href)||'' });
+  updateProgressBanner();
+  const boot = await bootstrapBackend();
+  state.isDemo = boot.isDemo;
+  state.status = boot.status;
+  state.selected = boot.selected;
+  state.stockFeature = boot.stockFeature;
+  state.stockUir = boot.stockUir;
+  state.cache = boot.cache;
+  state.cacheWasEmpty = boot.cacheWasEmpty;
 
-  // 初始化状态栏
-  updateStatusBar();
+  const demoBadge = $('demoBadge');
+  if (demoBadge) demoBadge.hidden = !state.isDemo;
 
-  showLoading(true);
-  try{
-    // 1) 确保必要的文件存在（app_cache.json、appList.xml 和 appList_new.xml）
-    await initCacheFile();
-    await initAppListFile();
-    await initAppListNewFile();
-
-    // 2) 先加载持久化缓存（这会设置isFirstTime和isChecking状态）
-    const cacheWasEmpty = await loadPersistentCache();
-    updateStatusBar();
-
-    // 3) 读取预勾选（XML）
-    await loadSelectedFromXml();
-
-    // 4) 秒拿包名并渲染（标题优先用缓存，否则用包名尾段）
-    const pkgs = await listPackagesFast();
-    APPS = pkgs.map(pkg => {
-      let name;
-      if (PERSISTENT_CACHE.has(pkg)) {
-        // 优先使用缓存中的名称
-        name = PERSISTENT_CACHE.get(pkg).name;
-        LABEL_CACHE.set(pkg, name); // 同步到内存缓存
-        return { pkg, name, labeled: true }; // 标记为已标记
-      } else {
-        // 否则使用包名尾段
-        const tail = pkg.split('.').pop() || pkg;
-        name = tail.charAt(0).toUpperCase() + tail.slice(1);
-        return { pkg, name, labeled: false };
-      }
-    });
-
-    // 更新应用映射和状态栏总数
-    APPS.forEach(app => APP_MAP.set(app.pkg, app));
-    STATUS_BAR.totalApps = APPS.length;
-    STATUS_BAR.labeledApps = APPS.filter(app => app.labeled).length;
-    // 初始化进度跟踪时间
-    STATUS_BAR.lastProgressTime = Date.now();
-    STATUS_BAR.lastLabeledCount = STATUS_BAR.labeledApps;
-    updateStatusBar();
-
-    // 5) 重新加载时需要排序
-    NEED_SORT_SELECTED = true;
-
-    // 6) 初始化Observer和渲染列表
-    initObserver();
-    render(APPS);
-
-    // 7) UI控制器设置菜单和搜索框交互（最高优先级，防止阻塞）
-    await fileLog('menu','setup-start');
-    try {
-      await uiController.setupMenuInteractions();
-      await fileLog('menu','setup-success');
-    } catch(e) {
-      await fileLog('menu','setup-error',{ error: String(e) });
-    }
-
-    // 8) 异步批量获取前50个未缓存应用的名称（不阻塞用户操作）
-    setTimeout(async () => {
-      const unlabeledApps = APPS.filter(app => !app.labeled);
-      const firstBatch = unlabeledApps.slice(0, 50);
-      if (firstBatch.length > 0) {
-        try {
-          const batchLabels = await batchGetLabels(firstBatch.map(a => a.pkg));
-
-          // 应用批量获取的结果并立即更新UI
-          firstBatch.forEach(app => {
-            if (batchLabels.has(app.pkg)) {
-              const newName = batchLabels.get(app.pkg);
-
-              // 立即更新UI显示（而不是重新渲染整个列表）
-              updateAppNameInUI(app.pkg, newName);
-            }
-          });
-        } catch(e) {
-          await fileLog('batchLabels','error',{ error: String(e) });
-        }
-      }
-    }, 100); // 非常短的延迟，让菜单先设置
-
-    // 9) 延迟处理剩余未标记的应用（低优先级）
-    setTimeout(() => {
-      const remaining = APPS.filter(app => !app.labeled);
-      if (remaining.length > 0) {
-        LABEL_QUEUE.push(...remaining);
-        runLabelWorkers();
-      }
-    }, 500); // 延迟500ms，让菜单优先设置
-    
-    // 10) 对于前100个应用中未缓存的，尝试快速API（更低优先级）
-    setTimeout(async () => {
-      const quickBatch = APPS.slice(0, 100).filter(app => !app.labeled);
-      const cacheUpdates = new Map();
-      
-      for (const app of quickBatch) {
-        const label = fastLabelByAPI(app.pkg);
-        if (label && label !== app.name) {
-          cacheUpdates.set(app.pkg, label);
-
-          // 立即更新UI
-          updateAppNameInUI(app.pkg, label);
-        }
-      }
-
-      // 批量更新缓存和状态
-      if (cacheUpdates.size > 0) {
-        batchUpdateCache(cacheUpdates);
-      }
-      
-    }, 500); // 500ms后开始快速标记，确保菜单优先设置
-    
-    const cachedCount = APPS.filter(app => app.labeled).length;
-    await fileLog('init','first-render',{ 
-      count: APPS.length, 
-      preselected: SELECTED.size, 
-      cachedCount: cachedCount,
-      uncachedCount: APPS.length - cachedCount
-    });
-    
-    // 11) 设置缓存自动保存和清理
-    setupCacheAutoSave();
-    setupPeriodicCacheSave(); // 设置定期保存缓存
-    
-    // 12) 清理缓存中不存在的应用（延迟执行，避免阻塞UI）
-    setTimeout(() => cleanupCache(), 5000);
-    
-    // 13) 设置定期检查标签完成状态
-    const completionCheckInterval = setInterval(() => {
-      checkLabelingComplete();
-      if (STATUS_BAR.isCompleted) {
-        clearInterval(completionCheckInterval);
-      }
-    }, 1000);
-    
-    // 初始检查（如果所有应用都已从缓存加载）
-    setTimeout(checkLabelingComplete, 500);
-    
-    // 启动死锁检测机制
-    setupDeadlockDetection();
-    
-  }catch(e){
-    await fileLog('init','error',{ error: String(e) });
-  }finally{
-    showLoading(false);
-    await fileLog('init','complete');
-  }
-
-  
-  // 绑定应用操作按钮事件
-  const sa = $('selectAll');
-  if (sa) {
-    const selectAllHandler = async () => {
-      APPS.forEach(a=>SELECTED.add(a.pkg));
-      // 直接更新复选框状态，避免重新渲染
-      updateCheckboxesOnly();
-      uiController.setCount(SELECTED.size, APPS.length);
-      // 实时保存到XML文件
-      if (AUTO_SAVE_ENABLED) {
-        await saveSelectedRealtime();
-      }
-      toast(t('selectAllComplete'));
-    };
-    sa.addEventListener('click', selectAllHandler);
-  }
-
-  const da = $('deselectAll');
-  if (da) {
-    const deselectAllHandler = async () => {
-      SELECTED.clear();
-      // 直接更新复选框状态，避免重新渲染
-      updateCheckboxesOnly();
-      uiController.setCount(SELECTED.size, APPS.length);
-      // 实时保存到XML文件
-      if (AUTO_SAVE_ENABLED) {
-        await saveSelectedRealtime();
-      }
-      toast(t('deselectAllComplete'));
-    };
-    da.addEventListener('click', deselectAllHandler);
-  }
-
-  const sv = $('save');
-  if (sv) {
-    const saveHandler = async () => {
-      await saveSelected();
-    };
-    sv.addEventListener('click', saveHandler);
-  }
-
-  const rb = $('reboot');
-  if (rb) {
-    const rebootHandler = async () => {
-      // 显示确认对话框
-      if (confirm(t('rebootConfirm'))) {
-        try {
-          // 执行重启命令，不显示toast因为用户看不到
-          await runExec('reboot');
-        } catch (error) {
-          toast(t('rebootFailed') + ': ' + error.message);
-        }
-      }
-    };
-    rb.addEventListener('click', rebootHandler);
-  }
-
-  // 设置UI控制器的回调函数
-  uiController.setCallbacks({
-    applyFilter: applyFilter,
-    reload: async () => {
-      NEED_SORT_SELECTED = true;
-      await init();
-    }
-  });
+  renderStatusUI();
+  probeMonetSupport();
+  await reloadPackageList();
 }
 
-// UI相关函数现在由UI控制器处理
-
-// 全屏和布局控制现在由UI控制器处理
-
-// UI组件和事件处理现在由UI控制器和新的初始化逻辑处理
-
-// 新的页面加载事件处理
-setupDOMContentLoaded(() => {
-  // 1. 立即初始化UI组件和布局，不等待数据加载
-  uiController.setupUIComponents();
-
-  // 2. 异步初始化数据和其他功能
-  init();
-});
-
-// 设置窗口事件
-setupWindowEvents(uiController);
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootstrapApp);
+} else {
+  bootstrapApp();
+}
